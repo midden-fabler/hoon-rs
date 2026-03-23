@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
+use std::time::SystemTime;
 use tower_lsp::lsp_types::{DocumentSymbol, Location, Position, SymbolKind, Url};
 use tracing::{debug, trace, warn};
 use walkdir::WalkDir;
@@ -32,6 +33,7 @@ struct IndexedFile {
     imports: Vec<ImportBinding>,
     path: Option<PathBuf>,
     stdlib_rank: u8,
+    mtime: Option<SystemTime>,
 }
 
 #[derive(Clone)]
@@ -49,6 +51,10 @@ impl WorkspaceIndex {
     }
 
     pub fn upsert_document(&self, uri: &Url, text: &str) {
+        self.upsert_document_with_mtime(uri, text, None);
+    }
+
+    fn upsert_document_with_mtime(&self, uri: &Url, text: &str, mtime: Option<SystemTime>) {
         let (defs, imports, path) = file_metadata(uri, text);
         let stdlib_rank = path
             .as_deref()
@@ -59,6 +65,7 @@ impl WorkspaceIndex {
             imports,
             path,
             stdlib_rank,
+            mtime,
         };
 
         let mut inner = self.inner.write().expect("workspace index lock");
@@ -172,22 +179,33 @@ impl WorkspaceIndex {
                 "import candidate resolution"
             );
             for cand_uri in candidates {
-                let defs = if let Some(file) = inner.by_file.get(&cand_uri) {
-                    file.defs.clone()
+                if let Some(file) = inner.by_file.get(&cand_uri) {
+                    let mut matched_in_file = false;
+                    for (name, loc) in &file.defs {
+                        if name == symbol {
+                            matched_in_file = true;
+                            out.push(loc.clone());
+                        }
+                    }
+                    if !matched_in_file && import.visible_symbol.as_deref() == Some(symbol) {
+                        if let Some(module_loc) = module_entry_location(&file.defs, &cand_uri) {
+                            out.push(module_loc);
+                        }
+                    }
                 } else {
                     trace!(candidate = %cand_uri, "import candidate uri missing from by_file");
-                    definitions_for_uri_from_disk(&cand_uri)
-                };
-                let mut matched_in_file = false;
-                for (name, loc) in &defs {
-                    if name == symbol {
-                        matched_in_file = true;
-                        out.push(loc.clone());
+                    let defs = definitions_for_uri_from_disk(&cand_uri);
+                    let mut matched_in_file = false;
+                    for (name, loc) in &defs {
+                        if name == symbol {
+                            matched_in_file = true;
+                            out.push(loc.clone());
+                        }
                     }
-                }
-                if !matched_in_file && import.visible_symbol.as_deref() == Some(symbol) {
-                    if let Some(module_loc) = module_entry_location(&defs, &cand_uri) {
-                        out.push(module_loc);
+                    if !matched_in_file && import.visible_symbol.as_deref() == Some(symbol) {
+                        if let Some(module_loc) = module_entry_location(&defs, &cand_uri) {
+                            out.push(module_loc);
+                        }
                     }
                 }
             }
@@ -273,14 +291,18 @@ impl WorkspaceIndex {
                 "member import candidates"
             );
             for cand_uri in candidates {
-                let defs = if let Some(file) = inner.by_file.get(&cand_uri) {
-                    file.defs.clone()
+                if let Some(file) = inner.by_file.get(&cand_uri) {
+                    for (name, loc) in &file.defs {
+                        if name == member_symbol {
+                            out.push(loc.clone());
+                        }
+                    }
                 } else {
-                    definitions_for_uri_from_disk(&cand_uri)
-                };
-                for (name, loc) in &defs {
-                    if name == member_symbol {
-                        out.push(loc.clone());
+                    let defs = definitions_for_uri_from_disk(&cand_uri);
+                    for (name, loc) in &defs {
+                        if name == member_symbol {
+                            out.push(loc.clone());
+                        }
                     }
                 }
             }
@@ -320,14 +342,31 @@ impl WorkspaceIndex {
         let files = collect_workspace_hoon_files(root, max_workspace_files, follow_symlinks);
         for path in files {
             scanned += 1;
-            let Ok(text) = fs::read_to_string(&path) else {
-                continue;
-            };
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
             seen_uris.insert(uri.clone());
-            self.upsert_document(&uri, &text);
+
+            // Skip files whose mtime hasn't changed since last index.
+            let disk_mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if let Some(disk_mt) = disk_mtime {
+                let dominated = self
+                    .inner
+                    .read()
+                    .expect("workspace index lock")
+                    .by_file
+                    .get(&uri)
+                    .and_then(|f| f.mtime)
+                    .is_some_and(|cached_mt| cached_mt >= disk_mt);
+                if dominated {
+                    continue;
+                }
+            }
+
+            let Ok(text) = fs::read_to_string(&path) else {
+                continue;
+            };
+            self.upsert_document_with_mtime(&uri, &text, disk_mtime);
             indexed += 1;
         }
 

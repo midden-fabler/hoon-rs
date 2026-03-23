@@ -32,7 +32,7 @@ impl Backend {
             }
 
             let uri_for_parse = uri_for_task.clone();
-            let text_for_parse = snapshot.text.clone();
+            let text_for_parse = Arc::clone(&snapshot.text);
             let diags = tokio::task::spawn_blocking(move || parse_diagnostics(&uri_for_parse, &text_for_parse))
                 .await
                 .unwrap_or_default();

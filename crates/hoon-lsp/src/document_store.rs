@@ -8,7 +8,7 @@ use crate::position_mapper::position_utf16_to_char_idx;
 #[derive(Clone)]
 pub struct DocumentSnapshot {
     pub version: i32,
-    pub text: String,
+    pub text: Arc<String>,
     pub rope: Rope,
 }
 
@@ -29,7 +29,7 @@ impl DocumentStore {
             uri.clone(),
             DocumentSnapshot {
                 version,
-                text,
+                text: Arc::new(text),
                 rope,
             },
         );
@@ -65,7 +65,7 @@ impl DocumentStore {
         }
 
         snap.version = version;
-        snap.text = snap.rope.to_string();
+        snap.text = Arc::new(snap.rope.to_string());
         self.docs.insert(uri.clone(), snap.clone());
         Some(snap)
     }
